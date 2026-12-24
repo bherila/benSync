@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import BenSyncCore
@@ -72,15 +73,22 @@ final class MemoryBackend: RemoteBackend {
         guard let contents = bytes[path] else { throw BackendError(.notFound, "Fixture contents not found.") }
         try contents.write(to: url); progress.totalUnitCount = Int64(contents.count); progress.completedUnitCount = Int64(contents.count)
     }
-    func upload(_ url: URL, to path: String, replacing version: String?, progress: Progress) throws {
+    func upload(_ url: URL, to path: String, replacing version: String?, staging: String, progress: Progress,
+                willPublish: (StagedUpload) throws -> Void) throws {
         try check(path)
         if let version {
             guard entries[path]?.version == version else { throw BackendError(.conflict, "Fixture version changed.") }
         } else if entries[path] != nil { throw BackendError(.collision, "Fixture name collision.") }
         uploads.append(path); let data = try Data(contentsOf: url)
-        bytes[path] = data
-        entries[path] = .init(name: (path as NSString).lastPathComponent, kind: .file, size: Int64(data.count), modified: 2, version: "uploaded-\(uploads.count)")
+        bytes[staging] = data
+        entries[staging] = .init(name: (staging as NSString).lastPathComponent, kind: .file, size: Int64(data.count), modified: 2, version: "uploaded-\(uploads.count)")
         progress.totalUnitCount = Int64(data.count); progress.completedUnitCount = Int64(data.count)
+        try willPublish(StagedUpload(entry: entries[staging]!, digest: Data(SHA256.hash(data: data))))
+        try check(path)
+        if let version, entries[path]?.version != version { throw BackendError(.conflict, "Fixture version changed.") }
+        var published = entries.removeValue(forKey: staging)!
+        published.name = (path as NSString).lastPathComponent
+        entries[path] = published; bytes[path] = bytes.removeValue(forKey: staging)
     }
     func createDirectory(_ path: String) throws {
         try check(path)

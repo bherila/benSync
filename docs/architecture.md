@@ -110,6 +110,42 @@ Later requests open a new connection, and nothing is replayed.
 Waiting for another process to release a destination is cancellable but not
 timed, because the holder may be making progress on a long transfer.
 
+## Mutation journal
+
+Each destination's catalogue database also records the intent of a remote
+change before it is made. Creating, replacing, moving, and combined
+rename-and-upload operations go through these states:
+
+| State | Meaning | After a crash |
+| --- | --- | --- |
+| prepared | Only our uniquely named staging file can exist | Remove it; not committed |
+| ready | The staged file's version and digest are on stable storage; the commit request may have been sent | Look for proof on the server |
+| completed | Catalogue and receipt were committed in one transaction | Recognize a repeated request |
+| (removed) | A later request named the resulting version, so File Provider received it | Nothing to do |
+
+Records are settled under the destination lock before any later mutation or
+directory listing. Removing the staging file first also stops a request the
+server may still be processing. A rename preserves size and modification time,
+so a target matching the staged file, whose staging file is gone, is proof of
+the commit. Without proof the record is dropped and the ordinary version and
+collision checks decide; nothing is blindly repeated or overwritten. A refusal
+from the server is recorded as not committed, even if the target looks alike.
+
+- A repeated request may carry newer local bytes. Their digest is compared with
+  the one that was sent, and different bytes are uploaded as a new edit.
+- An interrupted move is adopted only if the old name is gone and the new one
+  has the same version. Otherwise it is reported until a listing resolves it.
+- An interrupted folder creation is adopted only if the folder is empty, because
+  SFTP cannot show who created it.
+- If the original of a combined rename cannot be removed, both files stay. The
+  record is kept, so retries do not upload again and unrelated items continue.
+- Folder deletion updates the catalogue after each step and can resume. Unseen
+  remote children still stop it.
+
+Only the latest receipt per item is kept, until it is acknowledged or the item
+is removed. Creation receipts are kept with the catalogue. A record that cannot
+be read is retained but proves nothing. Recovery never downloads content.
+
 ## Write behavior
 
 Uploads stream to exclusive hidden staging files, optionally fsync the remote
@@ -144,7 +180,8 @@ sources.
 An S3 adapter should use bucket/prefix configuration and Keychain credential
 references; flatten paginated object listings into synthetic directories; retain
 ETags/version IDs as opaque versions; and use conditional requests/multipart
-uploads. Prefix moves and empty-directory behavior require explicit capability
+uploads. The backend contract requires a staged object that is published
+atomically and disappears when published. Prefix moves and empty-directory behavior require explicit capability
 choices because object storage has different semantics from a filesystem.
 
 A snapshot adapter should be read-only and address a pinned immutable snapshot

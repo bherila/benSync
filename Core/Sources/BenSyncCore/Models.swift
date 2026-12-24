@@ -116,6 +116,14 @@ public struct BackendCapabilities: OptionSet, Sendable {
     public static let delete = Self(rawValue: 1 << 2)
 }
 
+/// Uploaded bytes that are complete on the server but not yet published.
+public struct StagedUpload: Sendable {
+    /// The version the published file will have unless someone changes it.
+    public var entry: RemoteEntry
+    public var digest: Data
+    public init(entry: RemoteEntry, digest: Data) { self.entry = entry; self.digest = digest }
+}
+
 /// No Finder, SSH, S3, or backup-specific types cross this boundary.
 /// Implementations stream content to disk; callers never buffer whole files.
 public protocol RemoteBackend: AnyObject {
@@ -125,7 +133,12 @@ public protocol RemoteBackend: AnyObject {
     func list(_ path: String) throws -> [RemoteEntry]
     func stat(_ path: String) throws -> RemoteEntry
     func download(_ path: String, to url: URL, progress: Progress) throws
-    func upload(_ url: URL, to path: String, replacing version: String?, progress: Progress) throws
+    /// Writes to `staging`, a name only this upload uses, then publishes it at
+    /// `path` atomically. `willPublish` runs between the two; if it throws,
+    /// nothing is published. A missing staging file therefore means that it was
+    /// published or cleaned up, and removing one prevents a late publication.
+    func upload(_ url: URL, to path: String, replacing version: String?, staging: String, progress: Progress,
+                willPublish: (StagedUpload) throws -> Void) throws
     func createDirectory(_ path: String) throws
     func move(_ from: String, to: String) throws
     func remove(_ path: String, kind: NodeKind) throws
@@ -134,6 +147,9 @@ public protocol RemoteBackend: AnyObject {
 
 public extension RemoteBackend {
     func prepare(progress: Progress) {}
+    func upload(_ url: URL, to path: String, replacing version: String?, progress: Progress) throws {
+        try upload(url, to: path, replacing: version, staging: RemotePath.staging(beside: path), progress: progress) { _ in }
+    }
 }
 
 public struct BackendError: Error, Codable, LocalizedError, Sendable {
@@ -156,6 +172,10 @@ public enum RemotePath {
         guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
             throw BackendError(.invalid, "Invalid remote filename.")
         }
+    }
+    public static let stagingPrefix = ".bensync-upload-"
+    public static func staging(beside path: String) -> String {
+        append((path as NSString).deletingLastPathComponent, stagingPrefix + UUID().uuidString)
     }
     public static func append(_ parent: String, _ name: String) -> String {
         parent.isEmpty ? name : (parent == "/" ? "/" + name : parent + "/" + name)

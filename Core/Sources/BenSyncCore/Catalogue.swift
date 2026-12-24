@@ -29,11 +29,14 @@ public final class Catalogue {
         sqlite3_busy_timeout(db, 10_000)
         try execute("PRAGMA journal_mode=WAL")
         try execute("PRAGMA synchronous=NORMAL")
+        // On macOS a plain fsync does not reach stable storage.
+        try execute("PRAGMA fullfsync=ON")
         try execute("CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, parent TEXT NOT NULL, path TEXT NOT NULL UNIQUE, payload BLOB NOT NULL)")
         try execute("CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent, id)")
         try execute("CREATE TABLE IF NOT EXISTS changes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL, parent TEXT NOT NULL, deleted INTEGER NOT NULL)")
         try execute("CREATE INDEX IF NOT EXISTS changes_item ON changes(id, seq)")
         try execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        try createJournal()
         try transaction {
             if var root = try node(Node.rootID) {
                 root.entry.name = name; try put(root)
@@ -45,7 +48,7 @@ public final class Catalogue {
     deinit { sqlite3_close(db) }
 
     @discardableResult
-    private func query<T>(_ sql: String, _ values: [String] = [], row: (OpaquePointer) throws -> T) throws -> [T] {
+    func query<T>(_ sql: String, _ values: [String] = [], row: (OpaquePointer) throws -> T) throws -> [T] {
         lock.lock(); defer { lock.unlock() }
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw databaseError() }
@@ -61,17 +64,22 @@ public final class Catalogue {
             result.append(try row(statement))
         }
     }
-    private func execute(_ sql: String, _ values: [String] = []) throws { try query(sql, values) { _ in () } }
+    func execute(_ sql: String, _ values: [String] = []) throws { try query(sql, values) { _ in () } }
     private func databaseError() -> BackendError { BackendError(.internalError, "Offline catalogue: \(String(cString: sqlite3_errmsg(db)))") }
-    private func string(_ stmt: OpaquePointer, _ column: Int32) -> String { String(cString: sqlite3_column_text(stmt, column)) }
+    func string(_ stmt: OpaquePointer, _ column: Int32) -> String { String(cString: sqlite3_column_text(stmt, column)) }
     private func decode(_ stmt: OpaquePointer) throws -> Node {
         let size = Int(sqlite3_column_bytes(stmt, 0))
         guard let bytes = sqlite3_column_blob(stmt, 0) else { throw databaseError() }
         return try decoder.decode(Node.self, from: Data(bytes: bytes, count: size))
     }
+    /// WAL commits normally survive a process crash but not a power loss.
+    /// `durable` also waits for stable storage, for state that must not lag
+    /// behind a remote change.
     @discardableResult
-    public func transaction<T>(_ body: () throws -> T) throws -> T {
+    public func transaction<T>(durable: Bool = false, _ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
+        if durable { try execute("PRAGMA synchronous=FULL") }
+        defer { if durable { try? execute("PRAGMA synchronous=NORMAL") } }
         try execute("BEGIN IMMEDIATE")
         do { let value = try body(); try execute("COMMIT"); return value }
         catch { try? execute("ROLLBACK"); throw error }
@@ -158,6 +166,7 @@ public final class Catalogue {
         for node in nodes.reversed() {
             try execute("INSERT INTO changes(id,parent,deleted) VALUES (?,?,1)", [node.id, node.parentID])
             try execute("DELETE FROM nodes WHERE id=?", [node.id])
+            try execute("DELETE FROM operations WHERE item=? AND state IN ('completed','deleting')", [node.id])
         }
     }
     public func moveTree(_ id: String, to newPath: String, parentID: String, name: String) throws -> Node {
