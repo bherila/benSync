@@ -384,4 +384,155 @@ struct DestinationEngineTests {
         #expect(f.backend.uploads.isEmpty)
         #expect(f.backend.downloads.isEmpty)
     }
+
+    /// Runs `action` once a download has validated its bytes but before it can
+    /// take the destination lock: the second of its two version checks.
+    private func afterDownloadValidation(_ f: EngineFixture, of path: String, _ action: @escaping () throws -> Void) {
+        var checks = 0
+        f.backend.statResultHook = { checked in
+            guard checked == path else { return }
+            checks += 1
+            if checks == 2 { f.backend.statResultHook = nil; try action() }
+        }
+    }
+
+    @Test func finishedDownloadCannotReplaceANewerPublishedVersion() throws {
+        let f = try EngineFixture()
+        f.backend.addFile("/remote/notes.txt", text: "version A", version: "A")
+        _ = try f.engine.scan()
+        let old = try #require(try f.engine.catalogue.atPath("notes.txt"))
+        let edit = try f.directory.write("edit", "version B from another writer")
+        let writer = try DestinationEngine(destination: f.engine.destination, storage: f.storage, backend: f.backend)
+        var published: Node?
+        afterDownloadValidation(f, of: "/remote/notes.txt") {
+            published = try writer.modify(id: old.id, version: old.contentVersion, name: nil, parentID: nil, contents: edit,
+                                          tags: nil, changeTags: false, favoriteRank: nil, changeFavorite: false,
+                                          lastUsed: nil, changeLastUsed: false, progress: Progress(totalUnitCount: -1))
+        }
+        let target = f.directory.url.appendingPathComponent("hydrated")
+        expectBackendError(.conflict) { _ = try f.engine.download(old.id, to: target, progress: Progress(totalUnitCount: -1)) }
+        let newer = try #require(published)
+        #expect(newer.contentVersion != old.contentVersion)
+        #expect(try f.engine.catalogue.node(old.id) == newer)
+        #expect(!FileManager.default.fileExists(atPath: target.path))
+        let retried = try f.engine.download(old.id, to: target, progress: Progress(totalUnitCount: -1))
+        #expect(retried == newer)
+        #expect(try Data(contentsOf: target) == Data("version B from another writer".utf8))
+    }
+
+    @Test func downloadAcceptsAConcurrentPublicationOfTheSameVersion() throws {
+        let f = try EngineFixture()
+        f.backend.addFile("/remote/notes.txt", text: "old", version: "A")
+        _ = try f.engine.scan()
+        let old = try #require(try f.engine.catalogue.atPath("notes.txt"))
+        f.backend.addFile("/remote/notes.txt", text: "current", version: "B")
+        let scanner = try DestinationEngine(destination: f.engine.destination, storage: f.storage, backend: f.backend)
+        afterDownloadValidation(f, of: "/remote/notes.txt") { _ = try scanner.scan() }
+        let target = f.directory.url.appendingPathComponent("hydrated")
+        let result = try f.engine.download(old.id, to: target, progress: Progress(totalUnitCount: -1))
+        #expect(result.entry.version == "B")
+        #expect(try f.engine.catalogue.node(old.id) == result)
+        #expect(try Data(contentsOf: target) == Data("current".utf8))
+    }
+
+    @Test func downloadStillAdvancesAnOutdatedCatalogueEntry() throws {
+        let f = try EngineFixture()
+        f.backend.addFile("/remote/notes.txt", text: "old", version: "A")
+        _ = try f.engine.scan()
+        let old = try #require(try f.engine.catalogue.atPath("notes.txt"))
+        f.backend.addFile("/remote/notes.txt", text: "current", version: "B")
+        let result = try f.engine.download(old.id, to: f.directory.url.appendingPathComponent("hydrated"), progress: Progress(totalUnitCount: -1))
+        #expect(result.entry.version == "B")
+        #expect(try f.engine.catalogue.node(old.id)?.entry.version == "B")
+    }
+
+    private func collidingItem(_ body: () throws -> Void) throws -> Node? {
+        do { try body(); Issue.record("Expected a name collision."); return nil }
+        catch let error as BackendError { #expect(error.kind == .collision); return error.collidingItem }
+    }
+
+    @Test func cachedCollisionsIdentifyTheExistingItem() throws {
+        let f = try EngineFixture()
+        f.backend.addFile("/remote/one.txt", text: "one")
+        f.backend.addFile("/remote/other.txt", text: "two")
+        _ = try f.engine.scan()
+        let existing = try #require(try f.engine.catalogue.atPath("one.txt"))
+        let node = try #require(try f.engine.catalogue.atPath("other.txt"))
+        let local = try f.directory.write("local", "pending local bytes")
+        #expect(try collidingItem { _ = try f.modify(node, name: "ONE.TXT") } == existing)
+        #expect(try collidingItem {
+            _ = try f.engine.create(parentID: Node.rootID, name: "one.txt", kind: .file, contents: local,
+                                    creationID: "cached-collision", progress: Progress(totalUnitCount: -1))
+        } == existing)
+        #expect(f.backend.uploads.isEmpty)
+        #expect(f.backend.moves.isEmpty)
+        #expect(try Data(contentsOf: local) == Data("pending local bytes".utf8))
+    }
+
+    @Test func newlyDiscoveredCollisionsAreCataloguedAndIdentified() throws {
+        let f = try EngineFixture()
+        f.backend.addFile("/remote/mine.txt", text: "mine")
+        _ = try f.engine.scan()
+        let mine = try #require(try f.engine.catalogue.atPath("mine.txt"))
+        let local = try f.directory.write("local", "pending local bytes")
+        f.backend.addFile("/remote/created.txt", text: "unseen", version: "unseen-1")
+        f.backend.addFile("/remote/moved.txt", text: "unseen", version: "unseen-2")
+        f.backend.addFile("/remote/both.txt", text: "unseen", version: "unseen-3")
+        f.backend.addDirectory("/remote/folder")
+        func check(_ path: String, _ body: () throws -> Void) throws {
+            // Forget earlier discoveries so that each mutation finds its own.
+            try f.engine.catalogue.transaction {
+                for item in try f.engine.catalogue.children(Node.rootID) where item.id != mine.id { try f.engine.catalogue.removeTree(item.id) }
+            }
+            let item = try #require(try collidingItem(body))
+            #expect(item.path == path)
+            #expect(try f.engine.catalogue.atPath(path) == item)
+        }
+        try check("created.txt") {
+            _ = try f.engine.create(parentID: Node.rootID, name: "created.txt", kind: .file, contents: local,
+                                    creationID: "unseen-file", progress: Progress(totalUnitCount: -1))
+        }
+        try check("folder") {
+            _ = try f.engine.create(parentID: Node.rootID, name: "folder", kind: .directory, contents: nil,
+                                    creationID: "unseen-folder", progress: Progress(totalUnitCount: -1))
+        }
+        try check("moved.txt") { _ = try f.modify(mine, name: "moved.txt") }
+        try check("both.txt") { _ = try f.modify(mine, name: "both.txt", contents: local) }
+        #expect(try f.engine.catalogue.node(mine.id) == mine)
+        #expect(f.backend.uploads.isEmpty)
+        #expect(f.backend.moves.isEmpty)
+        #expect(f.backend.removals.isEmpty)
+        #expect(f.backend.bytes["/remote/created.txt"] == Data("unseen".utf8))
+        #expect(try Data(contentsOf: local) == Data("pending local bytes".utf8))
+    }
+
+    @Test func collisionsWithoutASyncableItemStayCollisions() throws {
+        let f = try EngineFixture()
+        _ = try f.engine.scan()
+        let local = try f.directory.write("local", "pending local bytes")
+        f.backend.addDirectory("/remote/node_modules")
+        func create(_ name: String) throws -> Node? {
+            try collidingItem {
+                _ = try f.engine.create(parentID: Node.rootID, name: name, kind: .file, contents: local,
+                                        creationID: "hidden-" + name, progress: Progress(totalUnitCount: -1))
+            }
+        }
+        // An excluded folder owns the name but must not enter the catalogue.
+        #expect(try create("node_modules") == nil)
+        #expect(try f.engine.catalogue.count() == 0)
+        // Losing the connection while identifying the item changes nothing.
+        f.backend.addFile("/remote/unseen.txt", text: "unseen")
+        f.backend.listHook = { _ in throw BackendError(.offline, "Fixture offline.") }
+        #expect(try create("unseen.txt") == nil)
+    }
+
+    @Test func collidingItemCrossesTheServiceBoundaryAndRemainsOptional() throws {
+        let node = Node(parentID: Node.rootID, path: "notes.txt", entry: .init(name: "notes.txt", kind: .file))
+        var response = BrokerResponse(); response.error = BackendError(.collision, "Fixture collision.", collidingItem: node)
+        let decoded = try JSONDecoder().decode(BrokerResponse.self, from: JSONEncoder().encode(response))
+        #expect(decoded.error?.collidingItem == node)
+        #expect(decoded.error?.localizedDescription == "Fixture collision.")
+        let plain = try JSONDecoder().decode(BackendError.self, from: Data(#"{"kind":"offline","message":"Fixture."}"#.utf8))
+        #expect(plain.collidingItem == nil)
+    }
 }

@@ -1,9 +1,9 @@
 # Validation
 
 Automated Core coverage uses Swift Testing and synthetic temporary fixtures.
-The current suite contains 93 tests across seven suites, including real SFTP
-integration, malformed-frame, pause/configuration, diagnostic privacy, and
-service-lifecycle tests; all passed in the final development run.
+The current suite contains 110 tests across eight suites, including real SFTP
+integration, malformed-frame, transport-stall, pause/configuration, diagnostic
+privacy, and service-lifecycle tests.
 The real SFTP integration tests launch `/usr/libexec/sftp-server` over local
 pipes: no SSH account, credentials, network listener, or remote destination is
 used. They test files larger than the transfer window, empty files, Unicode and
@@ -18,6 +18,13 @@ read-only capabilities, partial-refresh preservation, and refresh suppression.
 Mutation tests combine filename and content changes, exercise failed source
 removal, preflight recursive deletes against unseen/changed children, and ensure
 a missing descendant cannot remove its surviving parent from the catalogue.
+Interleaving tests publish a newer version while a download finishes, and
+collision tests cover both catalogued and previously unseen remote names.
+
+Transport tests use scripted child processes and a suspended SFTP server to
+cover a peer that stops reading or replying, cancellation of each wait, slow
+transfers that keep moving, truncated replies, and process cleanup. They target
+cancellation within two seconds and allow four more for loaded CI machines.
 
 `scripts/check.sh` runs these tests and builds the menu bar app, extension, XPC
 broker, and askpass helper with signing disabled. A passing build establishes
@@ -36,7 +43,9 @@ behavior by the unsigned builds or synthetic automated tests:
    its catalogue, open downloaded files, and save edits and new files.
 5. Reconnect and confirm pending writes upload; make concurrent remote edits
    and confirm conflicts retain local changes. Verify background reconnects do
-   not show authentication prompts.
+   not show authentication prompts. Create and rename local files onto names
+   that exist remotely, both listed and not yet scanned, and confirm Finder
+   resolves the collision and keeps the local bytes.
 6. Free space and confirm file contents are evicted while catalogue entries
    remain. Pending local edits must survive an eviction attempt.
 7. Remove the destination and confirm preserved downloads are revealed and no

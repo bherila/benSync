@@ -142,7 +142,12 @@ public struct BackendError: Error, Codable, LocalizedError, Sendable {
     }
     public let kind: Kind
     public let message: String
-    public init(_ kind: Kind, _ message: String) { self.kind = kind; self.message = message }
+    /// The catalogued item that already owns the requested name. Finder needs
+    /// it to resolve a collision; nil when no syncable item can be identified.
+    public let collidingItem: Node?
+    public init(_ kind: Kind, _ message: String, collidingItem: Node? = nil) {
+        self.kind = kind; self.message = message; self.collidingItem = collidingItem
+    }
     public var errorDescription: String? { message }
 }
 

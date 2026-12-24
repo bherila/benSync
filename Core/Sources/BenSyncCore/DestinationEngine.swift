@@ -62,8 +62,7 @@ public final class DestinationEngine {
             do {
                 try locked(progress) {
                     guard let parent = try catalogue.node(id) else { return }
-                    let entries = try backend.list(absolute(parent.path)).filter { !$0.name.hasPrefix(".bensync-upload-") }
-                    try catalogue.reconcile(parent: parent, entries: entries, exclusions: exclusions)
+                    try refresh(parent, exclusions: exclusions)
                     queue.append(contentsOf: try catalogue.children(parent.id).filter { $0.entry.kind == .directory }.map(\.id))
                 }
                 progress.completedUnitCount += 1
@@ -83,6 +82,12 @@ public final class DestinationEngine {
         }
         return result
     }
+    /// Caller holds the destination lock, so listing and commit are atomic
+    /// with respect to every other catalogue writer.
+    private func refresh(_ directory: Node, exclusions: Exclusions) throws {
+        let entries = try backend.list(absolute(directory.path)).filter { !$0.name.hasPrefix(".bensync-upload-") }
+        try catalogue.reconcile(parent: directory, entries: entries, exclusions: exclusions)
+    }
     public func download(_ id: String, to url: URL, progress: Progress) throws -> Node {
         try requireActiveConfiguration()
         backend.prepare(progress: progress)
@@ -96,7 +101,18 @@ public final class DestinationEngine {
             guard before == after else { try? FileManager.default.removeItem(at: url); throw BackendError(.conflict, "The remote file changed during download.") }
             return try locked(progress) {
                 guard var current = try catalogue.node(id), current.path == node.path else {
+                    try? FileManager.default.removeItem(at: url)
                     throw BackendError(.conflict, "The item moved during download. Retry to use its current location.")
+                }
+                // Another operation may have published while this one waited
+                // for the lock. Its metadata is newer than ours: keep it, and
+                // return these bytes only if they are that same version.
+                if current.entry != node.entry {
+                    guard current.entry.version == after.version else {
+                        try? FileManager.default.removeItem(at: url)
+                        throw BackendError(.conflict, "A newer version was found during download. Retry to fetch it.")
+                    }
+                    return current
                 }
                 current.entry = after
                 try catalogue.transaction { try catalogue.put(current) }
@@ -121,9 +137,27 @@ public final class DestinationEngine {
             throw BackendError(.conflict, "This item changed remotely. Your local changes are retained.")
         }
     }
+    private func occupant(parentID: String, name: String, except id: String?) throws -> Node? {
+        let matches = try catalogue.children(parentID).filter {
+            $0.id != id && $0.entry.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
+        }
+        return matches.first { Data($0.entry.name.utf8) == Data(name.utf8) } ?? matches.first
+    }
     private func collision(parentID: String, name: String, except id: String? = nil) throws {
-        if try catalogue.children(parentID).contains(where: { $0.id != id && $0.entry.name.compare(name, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }) {
-            throw BackendError(.collision, "An item with this name already exists.")
+        if let item = try occupant(parentID: parentID, name: name, except: id) {
+            throw BackendError(.collision, "An item with this name already exists.", collidingItem: item)
+        }
+    }
+    /// The server can hold a name that no scan has seen yet. Catalogue that
+    /// folder so the colliding item has a stable identity Finder can use. A
+    /// listing reports the server's own spelling, unlike a stat of our path.
+    private func identifyingCollision(in parent: Node, name: String, except id: String? = nil, _ body: () throws -> Void) throws {
+        do { try body() }
+        catch let error as BackendError where error.kind == .collision && error.collidingItem == nil {
+            // Failing to identify the item must not hide the collision itself.
+            try? refresh(parent, exclusions: Exclusions(destination.exclusions))
+            let item = try? occupant(parentID: parent.id, name: name, except: id)
+            throw BackendError(.collision, error.message, collidingItem: item)
         }
     }
     public func create(parentID: String, name: String, kind: NodeKind, contents: URL?, creationID: String,
@@ -142,10 +176,12 @@ public final class DestinationEngine {
             if let stored = try catalogue.state(receiptKey), let existing = try catalogue.node(stored) { return existing }
             try collision(parentID: parentID, name: name)
             let remote = try absolute(path)
-            if kind == .directory { try backend.createDirectory(remote) }
-            else {
-                guard let contents else { throw BackendError(.invalid, "The file has no contents to upload.") }
-                try backend.upload(contents, to: remote, replacing: nil, progress: progress)
+            try identifyingCollision(in: parent, name: name) {
+                if kind == .directory { try backend.createDirectory(remote) }
+                else {
+                    guard let contents else { throw BackendError(.invalid, "The file has no contents to upload.") }
+                    try backend.upload(contents, to: remote, replacing: nil, progress: progress)
+                }
             }
             let node = Node(parentID: parentID, path: path, entry: try backend.stat(remote))
             try catalogue.transaction { try catalogue.put(node); try catalogue.setState(receiptKey, node.id) }
@@ -177,7 +213,9 @@ public final class DestinationEngine {
                         // Publish new bytes under their new extension first.
                         // Readers must never see new-format bytes under the
                         // old extension (or old bytes under the new one).
-                        try backend.upload(contents, to: absolute(newPath), replacing: nil, progress: progress)
+                        try identifyingCollision(in: newParent, name: newName, except: id) {
+                            try backend.upload(contents, to: absolute(newPath), replacing: nil, progress: progress)
+                        }
                         try verify(node, version: version)
                         try backend.remove(absolute(node.path), kind: .file)
                         node = try catalogue.transaction {
@@ -190,7 +228,9 @@ public final class DestinationEngine {
                         try catalogue.transaction { try catalogue.put(node) }
                     }
                 } else if newPath != node.path {
-                    try backend.move(absolute(node.path), to: absolute(newPath))
+                    try identifyingCollision(in: newParent, name: newName, except: id) {
+                        try backend.move(absolute(node.path), to: absolute(newPath))
+                    }
                     node = try catalogue.transaction { try catalogue.moveTree(id, to: newPath, parentID: newParent.id, name: newName) }
                 }
             }

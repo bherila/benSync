@@ -48,7 +48,9 @@ final class ProviderItem: NSObject, NSFileProviderItem {
     }
 }
 
-func providerError(_ error: Error) -> NSError {
+/// `capabilities` describe the colliding item returned to Finder, so callers
+/// that can collide (create and modify) must pass the destination's own.
+func providerError(_ error: Error, capabilities: BackendCapabilities = []) -> NSError {
     guard let error = error as? BackendError else {
         return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
                        userInfo: [NSLocalizedDescriptionKey: error.localizedDescription, NSUnderlyingErrorKey: error])
@@ -57,7 +59,13 @@ func providerError(_ error: Error) -> NSError {
     switch error.kind {
     case .offline: code = .serverUnreachable
     case .notFound: code = .noSuchItem
-    case .collision: code = .filenameCollision
+    case .collision:
+        // Finder resolves a collision natively only when given the item that
+        // owns the name. The user's local file stays pending meanwhile.
+        if let item = error.collidingItem {
+            return NSError.fileProviderErrorForCollision(with: ProviderItem(item, capabilities: capabilities)) as NSError
+        }
+        code = .filenameCollision
     case .conflict: code = .localVersionConflictingWithServer
     case .permission: return NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError, userInfo: [NSLocalizedDescriptionKey: error.message])
     case .cancelled: return NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError, userInfo: [NSLocalizedDescriptionKey: error.message])
