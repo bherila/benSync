@@ -95,12 +95,30 @@ that still owns one. Completed operation metrics are recorded separately from
 the operation result; metric failures cannot cause successful mutations to be
 reported as failed. Logs and exported metrics have no free-text request fields.
 
+## Transport stalls and cancellation
+
+SFTP reads and writes both wait in short, cancellable steps. A connection fails
+after 40 seconds in which no byte moves in the direction being waited on; there
+is no limit on total transfer time. Connecting has its own deadline: 40 seconds,
+or 180 when the user may be answering an authentication dialog.
+
+An interrupted request can leave a partial frame, so its connection is never
+reused. Only the SSH process that session started is ended (forcibly after two
+seconds if needed); a shared multiplexing master and the SSH agent keep running.
+Later requests open a new connection, and nothing is replayed.
+
+Waiting for another process to release a destination is cancellable but not
+timed, because the holder may be making progress on a long transfer.
+
 ## Write behavior
 
 Uploads stream to exclusive hidden staging files, optionally fsync the remote
 file, recheck the destination version, then atomically rename into place.
 Creation and movement do not overwrite an existing remote name. Conflict
-errors retain pending edits in File Provider. The limitations of SFTP's version
+errors retain pending edits in File Provider. A name collision returns the item
+that owns the name so Finder can resolve it; when the catalogue has not seen it
+yet, its folder is listed first. A finished download never replaces catalogue
+metadata published while it was running. The limitations of SFTP's version
 heuristic and non-conditional rename are explicit in the README.
 
 For content plus rename, new-format bytes are published under the final name
