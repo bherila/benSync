@@ -1,9 +1,9 @@
 # Validation
 
 Automated Core coverage uses Swift Testing and synthetic temporary fixtures.
-The current suite contains 110 tests across eight suites, including real SFTP
-integration, malformed-frame, transport-stall, pause/configuration, diagnostic
-privacy, and service-lifecycle tests.
+The current suite contains 128 tests across nine suites, including real SFTP
+integration, malformed-frame, transport-stall, mutation-recovery,
+pause/configuration, diagnostic privacy, and service-lifecycle tests.
 The real SFTP integration tests launch `/usr/libexec/sftp-server` over local
 pipes: no SSH account, credentials, network listener, or remote destination is
 used. They test files larger than the transfer window, empty files, Unicode and
@@ -20,6 +20,14 @@ removal, preflight recursive deletes against unseen/changed children, and ensure
 a missing descendant cannot remove its surviving parent from the catalogue.
 Interleaving tests publish a newer version while a download finishes, and
 collision tests cover both catalogued and previously unseen remote names.
+
+Recovery tests stop each kind of mutation before and after the remote commit,
+after the local commit, and before the reply, then reopen the engine and repeat
+the request, with and without a refresh in between. They cover concurrent
+writers, newer local bytes, refused and unproven commits, and unreadable
+records, and also run against the real SFTP server. The crash is simulated by
+stopping the engine; killing the signed processes and cutting power are not
+covered.
 
 Transport tests use scripted child processes and a suspended SFTP server to
 cover a peer that stops reading or replying, cancellation of each wait, slow
@@ -55,7 +63,8 @@ behavior by the unsigned builds or synthetic automated tests:
    no new remote operation may begin after observing the saved pause state.
 9. Terminate the background service while reading and writing. Pending calls
    must return once, later calls reconnect, and ambiguous writes must retain
-   local edits without blind replay.
+   local edits without blind replay. Interrupted creates, edits, and renames
+   must finish without duplicate files or new Finder identities.
 
 No actual SSH destination has been added or modified during automated
 development validation.

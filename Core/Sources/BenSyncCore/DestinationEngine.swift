@@ -14,8 +14,10 @@ public final class DestinationEngine {
     public let destination: Destination
     public let catalogue: Catalogue
     private let storage: Storage
-    private let backend: RemoteBackend
+    let backend: RemoteBackend
     private var root: String?
+    /// Lets tests stop at an exact point, as a crash would.
+    var onBoundary: ((MutationBoundary) throws -> Void)?
 
     public init(destination: Destination, storage: Storage, backend: RemoteBackend) throws {
         self.destination = destination; self.storage = storage; self.backend = backend
@@ -24,7 +26,7 @@ public final class DestinationEngine {
     private func locked<T>(_ progress: Progress, _ body: () throws -> T) throws -> T {
         try storage.withLock(destination.id.uuidString, progress: progress) { try body() }
     }
-    private func absolute(_ path: String) throws -> String {
+    func absolute(_ path: String) throws -> String {
         try requireActiveConfiguration()
         if root == nil { root = try backend.canonicalRoot(destination.root) }
         return try RemotePath.absolute(root: root!, relative: path)
@@ -55,12 +57,15 @@ public final class DestinationEngine {
     }
     private func performScan(progress: Progress) throws -> ScanResult {
         let start = try catalogue.anchor(), exclusions = Exclusions(destination.exclusions)
-        var queue = [Node.rootID], position = 0, warnings = [String]()
+        var queue = [Node.rootID], position = 0, warnings = [String](), unsettled = Set<String>()
         while position < queue.count {
             if progress.isCancelled { throw BackendError(.cancelled, "Catalogue refresh cancelled.") }
             let id = queue[position]; position += 1
             do {
                 try locked(progress) {
+                    // Otherwise a renamed or created item would be catalogued
+                    // as an unrelated one, losing its identity in Finder.
+                    unsettled = try settleMutations(skipping: unsettled) { _ in false }
                     guard let parent = try catalogue.node(id) else { return }
                     try refresh(parent, exclusions: exclusions)
                     queue.append(contentsOf: try catalogue.children(parent.id).filter { $0.entry.kind == .directory }.map(\.id))
@@ -84,8 +89,11 @@ public final class DestinationEngine {
     }
     /// Caller holds the destination lock, so listing and commit are atomic
     /// with respect to every other catalogue writer.
-    private func refresh(_ directory: Node, exclusions: Exclusions) throws {
-        let entries = try backend.list(absolute(directory.path)).filter { !$0.name.hasPrefix(".bensync-upload-") }
+    func refresh(_ directory: Node, exclusions: Exclusions) throws {
+        let unsettled = try unsettledTargets()
+        let entries = try backend.list(absolute(directory.path)).filter {
+            !$0.name.hasPrefix(RemotePath.stagingPrefix) && !unsettled.contains(RemotePath.append(directory.path, $0.name))
+        }
         try catalogue.reconcile(parent: directory, entries: entries, exclusions: exclusions)
     }
     public func download(_ id: String, to url: URL, progress: Progress) throws -> Node {
@@ -120,7 +128,7 @@ public final class DestinationEngine {
             }
         } catch { disconnect(); throw error }
     }
-    private func require(_ id: String) throws -> Node {
+    func require(_ id: String) throws -> Node {
         guard let node = try catalogue.node(id) else { throw BackendError(.notFound, "Item not found.") }; return node
     }
     private func validate(_ path: String, kind: NodeKind) throws {
@@ -151,8 +159,8 @@ public final class DestinationEngine {
     /// The server can hold a name that no scan has seen yet. Catalogue that
     /// folder so the colliding item has a stable identity Finder can use. A
     /// listing reports the server's own spelling, unlike a stat of our path.
-    private func identifyingCollision(in parent: Node, name: String, except id: String? = nil, _ body: () throws -> Void) throws {
-        do { try body() }
+    private func identifyingCollision(in parent: Node, name: String, except id: String? = nil, _ body: () throws -> Node) throws -> Node {
+        do { return try body() }
         catch let error as BackendError where error.kind == .collision && error.collidingItem == nil {
             // Failing to identify the item must not hide the collision itself.
             try? refresh(parent, exclusions: Exclusions(destination.exclusions))
@@ -170,32 +178,63 @@ public final class DestinationEngine {
             let parent = try require(parentID), path = RemotePath.append(parent.path, name)
             guard parent.entry.kind == .directory else { throw BackendError(.invalid, "The parent must be a folder.") }
             try validate(path, kind: kind)
+            try settleMutations { $0.creationID == creationID || $0.touches([path]) }
             // File Provider replays this same identifier after a crash. Reuse
             // a committed completion receipt rather than uploading it again.
-            let receiptKey = "create:" + creationID
-            if let stored = try catalogue.state(receiptKey), let existing = try catalogue.node(stored) { return existing }
+            if let stored = try catalogue.state("create:" + creationID), let existing = try catalogue.node(stored),
+               let node = try replayed(existing, contents: contents, progress: progress) { return node }
             try collision(parentID: parentID, name: name)
-            let remote = try absolute(path)
-            try identifyingCollision(in: parent, name: name) {
-                if kind == .directory { try backend.createDirectory(remote) }
-                else {
-                    guard let contents else { throw BackendError(.invalid, "The file has no contents to upload.") }
-                    try backend.upload(contents, to: remote, replacing: nil, progress: progress)
-                }
+            var record = MutationRecord(kind: kind == .file ? .create : .createFolder, state: .ready, itemID: UUID().uuidString, parentID: parentID, target: path)
+            record.creationID = creationID
+            return try identifyingCollision(in: parent, name: name) {
+                if kind == .directory { return try commit(record) { try backend.createDirectory(absolute(path)) } }
+                guard let contents else { throw BackendError(.invalid, "The file has no contents to upload.") }
+                return try publish(record, contents: contents, replacing: nil, progress: progress)
             }
-            let node = Node(parentID: parentID, path: path, entry: try backend.stat(remote))
-            try catalogue.transaction { try catalogue.put(node); try catalogue.setState(receiptKey, node.id) }
-            return node
         }
+    }
+    /// The creation already succeeded, but the local file may have been edited
+    /// before File Provider repeated it. Never report bytes as saved that the
+    /// server does not have. Nil if the file is gone and must be created again.
+    private func replayed(_ existing: Node, contents: URL?, progress: Progress) throws -> Node? {
+        guard let contents, let receipt = try catalogue.completedMutation(of: existing.id) else { return existing }
+        let current = existing.entry.version == receipt.staged?.version
+        if current, try Self.digest(of: contents, progress: progress) == receipt.digest { return existing }
+        do {
+            guard current else { throw BackendError(.conflict, "This item has a newer remote version.") }
+            try verify(existing, version: nil)
+        } catch let error as BackendError where error.kind == .notFound {
+            try catalogue.transaction { try catalogue.removeTree(existing.id) }; return nil
+        } catch let error as BackendError where error.kind == .conflict {
+            throw BackendError(.collision, "Another version of this file was saved to the destination. Both versions are retained.",
+                               collidingItem: try catalogue.node(existing.id))
+        }
+        return try replaceContents(of: existing, with: contents, progress: progress)
+    }
+    private func replaceContents(of node: Node, with contents: URL, progress: Progress) throws -> Node {
+        let record = MutationRecord(kind: .replace, state: .ready, itemID: node.id, parentID: node.parentID, target: node.path, base: node.entry.version)
+        return try publish(record, contents: contents, replacing: node.entry.version, progress: progress)
     }
     public func modify(id: String, version: Data?, name: String?, parentID: String?, contents: URL?,
                        tags: Data?, changeTags: Bool, favoriteRank: Int64?, changeFavorite: Bool,
                        lastUsed: Date?, changeLastUsed: Bool, progress: Progress) throws -> Node {
         backend.prepare(progress: progress)
         return try locked(progress) {
-            var node = try require(id)
+            var node = try require(id), version = version, contents = contents
             if contents != nil || name != nil || parentID != nil {
                 try requireActiveConfiguration()
+                let requested = try RemotePath.append(require(parentID ?? node.parentID).path, name ?? node.entry.name)
+                try settleMutations { $0.itemID == id || $0.touches([node.path, requested]) }
+                node = try require(id)
+                if let receipt = try catalogue.completedMutation(of: id) {
+                    if isUnacknowledged(receipt, version: version, node: node) {
+                        version = node.contentVersion
+                        if let pending = contents, try Self.digest(of: pending, progress: progress) == receipt.digest { contents = nil }
+                    } else if version == node.contentVersion {
+                        // Naming our result as its base acknowledges it.
+                        try catalogue.transaction { try catalogue.forget(receipt) }
+                    }
+                }
                 guard id != Node.rootID else { throw BackendError(.permission, "This item is read-only.") }
                 if contents != nil, !backend.capabilities.contains(.write) { throw BackendError(.permission, "This destination cannot upload files.") }
                 if (name != nil || parentID != nil), !backend.capabilities.contains(.move) { throw BackendError(.permission, "This destination cannot move items.") }
@@ -207,31 +246,20 @@ public final class DestinationEngine {
                 guard !newPath.hasPrefix(node.path + "/") else { throw BackendError(.invalid, "A folder cannot contain itself.") }
                 try validate(newPath, kind: node.entry.kind)
                 try collision(parentID: newParent.id, name: newName, except: id)
-                if let contents {
-                    guard node.entry.kind == .file else { throw BackendError(.invalid, "Cannot upload file contents to a folder.") }
-                    if newPath != node.path {
+                if contents != nil, node.entry.kind != .file { throw BackendError(.invalid, "Cannot upload file contents to a folder.") }
+                if newPath != node.path {
+                    var record = MutationRecord(kind: contents == nil ? .move : .moveAndReplace, state: .ready, itemID: id,
+                                                parentID: newParent.id, target: newPath, base: node.entry.version)
+                    record.source = node.path
+                    node = try identifyingCollision(in: newParent, name: newName, except: id) {
                         // Publish new bytes under their new extension first.
                         // Readers must never see new-format bytes under the
                         // old extension (or old bytes under the new one).
-                        try identifyingCollision(in: newParent, name: newName, except: id) {
-                            try backend.upload(contents, to: absolute(newPath), replacing: nil, progress: progress)
-                        }
-                        try verify(node, version: version)
-                        try backend.remove(absolute(node.path), kind: .file)
-                        node = try catalogue.transaction {
-                            var moved = try catalogue.moveTree(id, to: newPath, parentID: newParent.id, name: newName)
-                            moved.entry = try backend.stat(absolute(newPath)); try catalogue.put(moved); return moved
-                        }
-                    } else {
-                        try backend.upload(contents, to: absolute(node.path), replacing: node.entry.version, progress: progress)
-                        node.entry = try backend.stat(absolute(node.path))
-                        try catalogue.transaction { try catalogue.put(node) }
+                        if let contents { return try publish(record, contents: contents, replacing: nil, progress: progress) }
+                        return try commit(record) { try backend.move(absolute(node.path), to: absolute(newPath)) }
                     }
-                } else if newPath != node.path {
-                    try identifyingCollision(in: newParent, name: newName, except: id) {
-                        try backend.move(absolute(node.path), to: absolute(newPath))
-                    }
-                    node = try catalogue.transaction { try catalogue.moveTree(id, to: newPath, parentID: newParent.id, name: newName) }
+                } else if let contents {
+                    node = try replaceContents(of: node, with: contents, progress: progress)
                 }
             }
             if changeTags { node.tagData = tags }
@@ -246,34 +274,53 @@ public final class DestinationEngine {
         try locked(progress) {
             try requireActiveConfiguration()
             guard backend.capabilities.contains(.delete), id != Node.rootID else { throw BackendError(.permission, "This item cannot be deleted.") }
+            try settleMutations { record in
+                try record.itemID == id || (catalogue.node(id).map { record.touches([$0.path]) } ?? false)
+            }
             guard let node = try catalogue.node(id) else { return } // idempotent replay
+            // An interrupted deletion already passed these checks. Its missing
+            // children and changed folder times are its own doing.
+            let resuming = try catalogue.interruptedDeletion(of: id) != nil
             do {
-                try verify(node, version: version)
+                if resuming { _ = try backend.stat(absolute(node.path)) } else { try verify(node, version: version) }
             } catch let error as BackendError where error.kind == .notFound {
                 try catalogue.transaction { try catalogue.removeTree(id) }; return
             }
             var plan = [Node]()
             func collect(_ item: Node) throws {
                 if item.entry.kind == .directory {
-                    let remote = try backend.list(absolute(item.path))
-                    let local = try catalogue.children(item.id)
-                    guard Set(remote.map(\.name)) == Set(local.map { $0.entry.name }) else {
+                    let remote = Set(try backend.list(absolute(item.path)).map(\.name))
+                    let local = try catalogue.children(item.id), names = Set(local.map { $0.entry.name })
+                    guard remote == names || (resuming && remote.isSubset(of: names)) else {
                         throw BackendError(.conflict, "The folder has changed remotely. Refresh before deleting it.")
                     }
-                    for child in local { try collect(child) }
+                    for child in local where remote.contains(child.entry.name) { try collect(child) }
                 }
-                try verify(item, version: item.contentVersion)
+                if !(resuming && item.entry.kind == .directory) { try verify(item, version: item.contentVersion) }
                 plan.append(item)
             }
-            try collect(node)
-            for item in plan {
-                if progress.isCancelled { throw BackendError(.cancelled, "Deletion cancelled.") }
-                // Deleting children changes their parent's directory
-                // mtime; files are rechecked, directories use safe RMDIR.
-                if item.entry.kind == .file { try verify(item, version: item.contentVersion) }
-                try backend.remove(absolute(item.path), kind: item.entry.kind)
+            do {
+                try collect(node)
+                if node.entry.kind == .directory, !resuming {
+                    let record = MutationRecord(kind: .delete, state: .deleting, itemID: id, parentID: node.parentID, target: node.path, base: node.entry.version)
+                    try catalogue.transaction(durable: true) { try catalogue.journal(record) }
+                }
+                for item in plan {
+                    if progress.isCancelled { throw BackendError(.cancelled, "Deletion cancelled.") }
+                    // Deleting children changes their parent's directory
+                    // mtime; files are rechecked, directories use safe RMDIR.
+                    if item.entry.kind == .file { try verify(item, version: item.contentVersion) }
+                    try backend.remove(absolute(item.path), kind: item.entry.kind)
+                    try onBoundary?(.remoteCommitted)
+                    // Record each step, so that a later failure cannot leave
+                    // deleted children in the catalogue.
+                    try catalogue.transaction { try catalogue.removeTree(item.id) }
+                }
+            } catch let error as BackendError where error.kind == .notFound && node.entry.kind == .directory {
+                // Finder would read "not found" as the whole folder being gone.
+                throw BackendError(.conflict, "The folder changed remotely while it was being deleted. Refresh, then delete it again.")
             }
-            try catalogue.transaction { try catalogue.removeTree(id) }
+            try onBoundary?(.locallyCommitted)
         }
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public final class SFTPBackend: RemoteBackend {
     public let capabilities: BackendCapabilities = [.write, .move, .delete]
@@ -157,7 +158,8 @@ public final class SFTPBackend: RemoteBackend {
     private func existing(_ path: String) throws -> RemoteEntry? {
         do { return try stat(path) } catch let error as BackendError where error.kind == .notFound { return nil }
     }
-    public func upload(_ url: URL, to path: String, replacing version: String?, progress: Progress) throws {
+    public func upload(_ url: URL, to path: String, replacing version: String?, staging temp: String, progress: Progress,
+                       willPublish: (StagedUpload) throws -> Void) throws {
         try confined(path, parentOnly: true)
         let wire = try session()
         let previous = try existing(path)
@@ -168,7 +170,6 @@ public final class SFTPBackend: RemoteBackend {
                 throw BackendError(.unsupported, "Safe replacement requires the OpenSSH atomic rename extension.")
             }
         } else if previous != nil { throw BackendError(.collision, "An item with this name already exists on the destination.") }
-        let temp = RemotePath.append((path as NSString).deletingLastPathComponent, ".bensync-upload-" + UUID().uuidString)
         var committed = false
         defer { if !committed { _ = try? wire.status(wire.request(13) { $0.string(temp) }) } }
         let handle = try open(temp, flags: 2 | 8 | 32, permissions: previous?.permissions ?? 0o600) // WRITE|CREAT|EXCL
@@ -176,12 +177,13 @@ public final class SFTPBackend: RemoteBackend {
         defer { if !closed { _ = try? wire.status(wire.request(4) { $0.bytes(handle) }) } }
         let file = try FileHandle(forReadingFrom: url); defer { try? file.close() }
         progress.totalUnitCount = Int64(try file.seekToEnd()); try file.seek(toOffset: 0)
-        var offset: UInt64 = 0, eof = false
+        var offset: UInt64 = 0, eof = false, hash = SHA256()
         while !eof {
             try check(progress)
             var requests = [(UInt32, Int)]()
             for _ in 0..<pipelineDepth {
                 guard let data = try file.read(upToCount: chunkSize), !data.isEmpty else { eof = true; break }
+                hash.update(data: data)
                 let at = offset
                 let id = try wire.send(6) { $0.bytes(handle); $0.uint64(at); $0.bytes(data) }
                 requests.append((id, data.count)); offset += UInt64(data.count)
@@ -193,6 +195,7 @@ public final class SFTPBackend: RemoteBackend {
         }
         _ = try wire.status(wire.request(4) { $0.bytes(handle) }); closed = true
         try check(progress)
+        try willPublish(StagedUpload(entry: try stat(temp), digest: Data(hash.finalize())))
         if let version {
             guard try existing(path)?.version == version else { throw BackendError(.conflict, "The remote file changed during upload. Your local edits are retained.") }
             _ = try wire.status(wire.request(200) { $0.string("posix-rename@openssh.com"); $0.string(temp); $0.string(path) })
