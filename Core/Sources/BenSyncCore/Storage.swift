@@ -42,13 +42,30 @@ public final class Storage {
         try JSONEncoder().encode(values).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
-    public func withLock<T>(_ name: String, _ body: () throws -> T) throws -> T {
+    /// Waiting has no time limit, because the holder may be making progress on
+    /// a large transfer. Passing `progress` makes the wait cancellable.
+    public func withLock<T>(_ name: String, progress: Progress? = nil, _ body: () throws -> T) throws -> T {
         let directory = root.appendingPathComponent("Locks")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let fd = open(directory.appendingPathComponent(name + ".lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw BackendError(.internalError, "Cannot open destination lock.") }
-        defer { close(fd) }
-        while flock(fd, LOCK_EX) != 0 { if errno != EINTR { throw BackendError(.internalError, "Cannot lock destination.") } }
+        var ownsDescriptor = true
+        defer { if ownsDescriptor { close(fd) } }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else { throw BackendError(.internalError, "Cannot lock destination.") }
+            if let progress {
+                let wait = LockWait(fd)
+                while !wait.finished(within: 0.1) {
+                    if progress.isCancelled, wait.abandon() {
+                        ownsDescriptor = false
+                        throw BackendError(.cancelled, "Operation cancelled.")
+                    }
+                }
+                guard wait.acquired else { throw BackendError(.internalError, "Cannot lock destination.") }
+            } else {
+                while flock(fd, LOCK_EX) != 0 { if errno != EINTR { throw BackendError(.internalError, "Cannot lock destination.") } }
+            }
+        }
         defer { flock(fd, LOCK_UN) }
         return try body()
     }
@@ -67,4 +84,36 @@ public final class Storage {
     public func diagnosticsSnapshot() throws -> DiagnosticsSnapshot { try diagnosticsStore().snapshot() }
     public func setDiagnosticsEnabled(_ enabled: Bool) throws { try diagnosticsStore().setEnabled(enabled) }
     public func recordDiagnostic(_ event: DiagnosticEvent) throws { try diagnosticsStore().record(event) }
+}
+
+/// Blocks in flock on a helper thread so the caller can stop waiting. Polling
+/// with LOCK_NB instead would let a scan, which releases and immediately
+/// retakes the lock for every directory, starve a waiting mutation.
+private final class LockWait: @unchecked Sendable {
+    private enum State { case waiting, acquired, failed, abandoned }
+    private let condition = NSCondition()
+    private var state = State.waiting
+
+    init(_ fd: Int32) {
+        Thread.detachNewThread { [self] in
+            var status: Int32
+            repeat { status = flock(fd, LOCK_EX) } while status != 0 && errno == EINTR
+            condition.lock(); defer { condition.unlock() }
+            if state == .abandoned { close(fd) } // releases a lock nobody wants
+            else { state = status == 0 ? .acquired : .failed; condition.signal() }
+        }
+    }
+    var acquired: Bool { condition.lock(); defer { condition.unlock() }; return state == .acquired }
+    func finished(within interval: TimeInterval) -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        if state == .waiting { _ = condition.wait(until: Date().addingTimeInterval(interval)) }
+        return state != .waiting
+    }
+    /// Hands the descriptor to the helper thread. False if the wait finished
+    /// first, in which case the caller still owns the descriptor.
+    func abandon() -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        guard state == .waiting else { return false }
+        state = .abandoned; return true
+    }
 }

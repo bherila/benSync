@@ -5,7 +5,7 @@ public final class SFTPBackend: RemoteBackend {
     private let profile: String?
     private let localServer: URL?
     private var options: SSHSessionOptions
-    private var wire: SFTPWire?
+    private(set) var wire: SFTPWire?
     private var root: String?
     private let chunkSize = 32 * 1024
     private let pipelineDepth = 16
@@ -13,14 +13,15 @@ public final class SFTPBackend: RemoteBackend {
     public init(profile: String, options: SSHSessionOptions = .init()) { self.profile = profile; localServer = nil; self.options = options }
     /// Integration tests use the real system SFTP server over pipes, with no
     /// network listener, credentials, or access to a user's remote destinations.
-    public init(localServer: URL) { profile = nil; self.localServer = localServer; self.options = .init() }
+    public convenience init(localServer: URL) { self.init(localServer: localServer, options: .init()) }
+    init(localServer: URL, options: SSHSessionOptions) { profile = nil; self.localServer = localServer; self.options = options }
     public func disconnect() { wire?.disconnect(); wire = nil }
     public func prepare(progress: Progress) {
         options.isCancelled = { progress.isCancelled }
         wire?.isCancelled = options.isCancelled
     }
     private func session() throws -> SFTPWire {
-        if let wire, wire.process.isRunning { return wire }
+        if let wire, wire.isUsable { return wire }
         let currentOptions = options
         options.allowInteraction = false // Permission to prompt is single-use.
         let new = try SFTPWire(profile: profile, localServer: localServer, options: currentOptions); wire = new; return new
@@ -108,7 +109,10 @@ public final class SFTPBackend: RemoteBackend {
     public func download(_ path: String, to url: URL, progress: Progress) throws {
         try confined(path)
         let entry = try stat(path), wire = try session()
-        wire.isCancelled = { progress.isCancelled }; defer { wire.isCancelled = nil }
+        // Unlike an upload, a finished download has no remote outcome to record,
+        // so the caller's following version check stays cancellable.
+        let previous = wire.isCancelled
+        wire.isCancelled = { progress.isCancelled }; defer { wire.isCancelled = previous }
         guard entry.kind == .file else { throw BackendError(.invalid, "Only regular files can be downloaded.") }
         progress.totalUnitCount = entry.size
         let handle = try open(path, flags: 1)

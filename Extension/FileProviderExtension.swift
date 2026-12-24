@@ -42,6 +42,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     private func providerItem(_ node: Node) -> ProviderItem {
         ProviderItem(node, capabilities: destination?.backend.capabilities ?? [])
     }
+    private func mutationError(_ error: Error) -> Error {
+        error is NSFileProviderError ? error : providerError(error, capabilities: destination?.backend.capabilities ?? [])
+    }
     private func refreshIfNeeded() {
         guard let (_, _, destination) = try? local(), !destination.paused else { return }
         stateLock.lock()
@@ -126,9 +129,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 message.token = try stage(contents, storage: storage)
                 broker.perform(message, progress: progress) { [self] result in
                     do { let response = try result.get(); guard let node = response.node else { throw BackendError(.internalError, "Missing created item.") }; signal(); completionHandler(providerItem(node), [], false, nil) }
-                    catch { signal(); completionHandler(nil, [], false, error is NSFileProviderError ? error : providerError(error)) }
+                    catch { signal(); completionHandler(nil, [], false, mutationError(error)) }
                 }
-            } catch { completionHandler(nil, [], false, error is NSFileProviderError ? error : providerError(error)) }
+            } catch { completionHandler(nil, [], false, mutationError(error)) }
         }
         return progress
     }
@@ -148,9 +151,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 message.changeLastUsed = changedFields.contains(.lastUsedDate); message.lastUsed = item.lastUsedDate ?? nil
                 broker.perform(message, progress: progress) { [self] result in
                     do { let response = try result.get(); guard let node = response.node else { throw BackendError(.internalError, "Missing modified item.") }; signal(); completionHandler(providerItem(node), [], false, nil) }
-                    catch { signal(); completionHandler(nil, [], false, providerError(error)) }
+                    catch { signal(); completionHandler(nil, [], false, mutationError(error)) }
                 }
-            } catch { completionHandler(nil, [], false, providerError(error)) }
+            } catch { completionHandler(nil, [], false, mutationError(error)) }
         }
         return progress
     }

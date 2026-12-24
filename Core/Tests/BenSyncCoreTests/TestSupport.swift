@@ -41,6 +41,8 @@ final class MemoryBackend: RemoteBackend {
     var moves = [(String, String)]()
     var disconnects = 0
     var statHook: ((String) throws -> Void)?
+    /// Runs after a stat has captured its result, before the caller sees it.
+    var statResultHook: ((String) throws -> Void)?
     var listHook: ((String) throws -> Void)?
 
     func addDirectory(_ path: String) { entries[path] = .init(name: (path as NSString).lastPathComponent, kind: .directory, permissions: 0o40755) }
@@ -62,6 +64,7 @@ final class MemoryBackend: RemoteBackend {
     func stat(_ path: String) throws -> RemoteEntry {
         try check(path); try statHook?(path)
         guard let item = entries[path] else { throw BackendError(.notFound, "Fixture item not found.") }
+        try statResultHook?(path)
         return item
     }
     func download(_ path: String, to url: URL, progress: Progress) throws {
