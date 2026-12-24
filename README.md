@@ -109,15 +109,17 @@ are not required. A green CI run does not establish signed Finder behavior.
   compare-and-swap: an independent remote writer can race it. For strong
   concurrent-writer guarantees, a backend needs conditional writes or locking
   respected by every writer.
-- Completed creation receipts are durable and avoid retransfers on replay.
-  If the remote operation succeeds but the local completion receipt cannot be
-  committed, a retry can surface a name collision. Interrupted uploads can
-  leave hidden `.bensync-upload-*` staging files on the remote server.
-  They are excluded from enumeration and are not automatically deleted based
-  solely on their filename.
+- An interrupted change is settled from evidence on the server before anything
+  that depends on it. If another writer has changed the item since, the outcome
+  can be a conflict or name collision instead; both versions are kept. The
+  evidence is a file's size and modification time, with the limit above.
+- Interrupted uploads can leave hidden `.bensync-upload-*` staging files on the
+  server. The next change or refresh removes those benSync has a record of.
+  Others are excluded from enumeration but never deleted based on their name.
 - Combined content-and-name changes publish the new file before removing the
   old name. Failure can leave both remote names; it preserves the old bytes
-  and pending local edits instead of overwriting a conflicting source.
+  and pending local edits instead of overwriting a conflicting source. A retry
+  finishes the rename without uploading again.
 - Symlinks and special files are not synced. Tags and last-used metadata are
   local to this Mac. External remote renames appear as delete/create because
   SFTP v3 has no portable persistent file identity.
