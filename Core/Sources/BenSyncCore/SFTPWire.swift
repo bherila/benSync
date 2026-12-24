@@ -6,6 +6,10 @@ public struct SSHSessionOptions {
     public var allowInteraction: Bool
     public var controlDirectory: URL?
     public var isCancelled: (() -> Bool)?
+    /// Longest wait without a single byte moving. It is not a limit on total
+    /// duration: a slow transfer that keeps progressing is never cut off.
+    /// OpenSSH's own keepalive (30 seconds) normally reports a dead peer first.
+    var inactivityTimeout: TimeInterval = 40
     public init(askpassExecutable: URL? = nil, allowInteraction: Bool = false, controlDirectory: URL? = nil) {
         self.askpassExecutable = askpassExecutable; self.allowInteraction = allowInteraction; self.controlDirectory = controlDirectory
     }
@@ -54,13 +58,16 @@ final class SFTPWire {
     private var pending: [UInt32: (UInt8, Packet)] = [:]
     private let errorLock = NSLock()
     private var errorTail = Data()
-    private var negotiated = false
-    private let handshakeTimeout: TimeInterval
+    private let inactivityTimeout: TimeInterval
+    /// Set only while connecting. Host trust and password dialogs need time
+    /// for deliberate user input, so this is separate from inactivity.
+    private var handshakeDeadline: DispatchTime?
+    private var closed = false
     private(set) var extensions: [String: String] = [:]
     var isCancelled: (() -> Bool)?
 
     init(profile: String? = nil, localServer: URL? = nil, options: SSHSessionOptions = .init()) throws {
-        handshakeTimeout = options.allowInteraction ? 180 : 40
+        inactivityTimeout = options.inactivityTimeout
         isCancelled = options.isCancelled
         if let localServer { process.executableURL = localServer; process.arguments = [] }
         else {
@@ -96,7 +103,13 @@ final class SFTPWire {
         }
         do {
             try process.run()
-            _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            handshakeDeadline = .now() + (options.allowInteraction ? 180 : options.inactivityTimeout)
+            let stdin = input.fileHandleForWriting.fileDescriptor
+            _ = fcntl(stdin, F_SETNOSIGPIPE, 1)
+            // A blocking write could hang forever on a peer that stops reading.
+            guard fcntl(stdin, F_SETFL, fcntl(stdin, F_GETFL) | O_NONBLOCK) == 0 else {
+                throw BackendError(.internalError, "Cannot configure the SSH connection.")
+            }
             var initialize = Packet(); initialize.byte(1); initialize.uint32(3)
             try writeFrame(initialize.data)
             var version = Packet(try readFrame())
@@ -104,14 +117,26 @@ final class SFTPWire {
             while version.offset < version.data.count {
                 let name = try version.readString(); extensions[name] = try version.readString()
             }
-            negotiated = true
+            handshakeDeadline = nil
         } catch { disconnect(); throw error }
     }
     deinit { disconnect() }
+    /// False once any request was interrupted: a partly written frame or an
+    /// unread reply leaves the stream unusable, even while ssh is still exiting.
+    var isUsable: Bool { !closed && process.isRunning }
+    /// Ends only the ssh process this session started. A shared multiplexing
+    /// master and the user's agent are separate processes and keep running.
     func disconnect() {
+        guard !closed else { return }
+        closed = true
         errors.fileHandleForReading.readabilityHandler = nil
         try? input.fileHandleForWriting.close()
-        if process.isRunning { process.terminate() }
+        if process.isRunning {
+            process.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) { [process] in
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
+        }
         try? output.fileHandleForReading.close()
         try? errors.fileHandleForReading.close()
     }
@@ -160,31 +185,55 @@ final class SFTPWire {
         guard reply.0 == type else { throw BackendError(.invalid, "Unexpected SFTP reply.") }
         return reply.1
     }
+    /// The connection cannot be reused after an interrupted read or write.
+    private func abort(_ error: BackendError) -> BackendError { disconnect(); return error }
+    private func deadline() -> DispatchTime { handshakeDeadline ?? .now() + inactivityTimeout }
+    /// Returns when the descriptor is ready, including for an error or hangup
+    /// that the following read or write will report.
+    private func wait(_ descriptor: Int32, for events: Int32, until deadline: DispatchTime) throws {
+        while true {
+            if isCancelled?() == true { throw abort(BackendError(.cancelled, "Transfer cancelled.")) }
+            var item = pollfd(fd: descriptor, events: Int16(events), revents: 0)
+            let ready = poll(&item, 1, 100)
+            if ready > 0 { return }
+            guard ready == 0 || errno == EINTR, .now() < deadline else { throw abort(failure()) }
+        }
+    }
     private func writeFrame(_ data: Data) throws {
+        guard !closed else { throw failure() }
         var frame = Packet(); frame.uint32(UInt32(data.count)); frame.data.append(data)
-        do { try input.fileHandleForWriting.write(contentsOf: frame.data) } catch { throw failure() }
+        let descriptor = input.fileHandleForWriting.fileDescriptor
+        var limit = deadline()
+        try frame.data.withUnsafeBytes { bytes in
+            var position = 0
+            while position < bytes.count {
+                try wait(descriptor, for: POLLOUT, until: limit)
+                let n = Darwin.write(descriptor, bytes.baseAddress!.advanced(by: position), bytes.count - position)
+                if n < 0 && errno == EINTR { continue }
+                // Ready, but without room for this write: do not spin.
+                if n < 0 && errno == EAGAIN { usleep(1000); if .now() < limit { continue } }
+                guard n > 0 else { throw abort(failure()) }
+                position += n; limit = deadline()
+            }
+        }
     }
     private func readFrame() throws -> Data {
         var header = Packet(try readExact(4)); let size = Int(try header.read32())
-        guard size > 0, size <= 16 * 1024 * 1024 else { throw BackendError(.invalid, "Invalid SFTP frame size.") }
+        guard size > 0, size <= 16 * 1024 * 1024 else { throw abort(BackendError(.invalid, "Invalid SFTP frame size.")) }
         return try readExact(size)
     }
     private func readExact(_ count: Int) throws -> Data {
+        guard !closed else { throw failure() }
         var data = Data(count: count), position = 0
-        // Host trust / password dialogs need time for deliberate user input.
-        let deadline = Date().addingTimeInterval(negotiated ? 40 : handshakeTimeout)
+        let descriptor = output.fileHandleForReading.fileDescriptor
+        var limit = deadline()
         try data.withUnsafeMutableBytes { bytes in
             while position < count {
-                if isCancelled?() == true { if process.isRunning { process.terminate() }; throw BackendError(.cancelled, "Transfer cancelled.") }
-                var descriptor = pollfd(fd: output.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                let wait = poll(&descriptor, 1, 250)
-                if wait < 0 && errno == EINTR { continue }
-                guard wait >= 0, Date() < deadline else { if process.isRunning { process.terminate() }; throw failure() }
-                if wait == 0 { continue }
-                let n = Darwin.read(descriptor.fd, bytes.baseAddress!.advanced(by: position), count - position)
+                try wait(descriptor, for: POLLIN, until: limit)
+                let n = Darwin.read(descriptor, bytes.baseAddress!.advanced(by: position), count - position)
                 if n < 0 && errno == EINTR { continue }
-                guard n > 0 else { throw failure() }
-                position += n
+                guard n > 0 else { throw abort(failure()) }
+                position += n; limit = deadline()
             }
         }
         return data

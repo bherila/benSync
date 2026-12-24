@@ -21,8 +21,8 @@ public final class DestinationEngine {
         self.destination = destination; self.storage = storage; self.backend = backend
         self.catalogue = try storage.catalogue(destination)
     }
-    private func locked<T>(_ body: () throws -> T) throws -> T {
-        try storage.withLock(destination.id.uuidString) { try body() }
+    private func locked<T>(_ progress: Progress, _ body: () throws -> T) throws -> T {
+        try storage.withLock(destination.id.uuidString, progress: progress) { try body() }
     }
     private func absolute(_ path: String) throws -> String {
         try requireActiveConfiguration()
@@ -41,7 +41,7 @@ public final class DestinationEngine {
     public func scan(progress: Progress = Progress(totalUnitCount: -1), minimumAge: TimeInterval = 0) throws -> ScanResult {
         try requireActiveConfiguration()
         backend.prepare(progress: progress)
-        return try storage.withLock(destination.id.uuidString + "-scan") {
+        return try storage.withLock(destination.id.uuidString + "-scan", progress: progress) {
             if minimumAge > 0, let last = try catalogue.state("lastScan"), let time = Double(last), Date().timeIntervalSince1970 - time < minimumAge {
                 if let encoded = try catalogue.state("lastScanResult"), let data = encoded.data(using: .utf8) {
                     var cached = try JSONDecoder().decode(ScanResult.self, from: data)
@@ -60,7 +60,7 @@ public final class DestinationEngine {
             if progress.isCancelled { throw BackendError(.cancelled, "Catalogue refresh cancelled.") }
             let id = queue[position]; position += 1
             do {
-                try locked {
+                try locked(progress) {
                     guard let parent = try catalogue.node(id) else { return }
                     let entries = try backend.list(absolute(parent.path)).filter { !$0.name.hasPrefix(".bensync-upload-") }
                     try catalogue.reconcile(parent: parent, entries: entries, exclusions: exclusions)
@@ -94,7 +94,7 @@ public final class DestinationEngine {
             try backend.download(path, to: url, progress: progress)
             let after = try backend.stat(path)
             guard before == after else { try? FileManager.default.removeItem(at: url); throw BackendError(.conflict, "The remote file changed during download.") }
-            return try locked {
+            return try locked(progress) {
                 guard var current = try catalogue.node(id), current.path == node.path else {
                     throw BackendError(.conflict, "The item moved during download. Retry to use its current location.")
                 }
@@ -129,7 +129,7 @@ public final class DestinationEngine {
     public func create(parentID: String, name: String, kind: NodeKind, contents: URL?, creationID: String,
                        progress: Progress) throws -> Node {
         backend.prepare(progress: progress)
-        return try locked {
+        return try locked(progress) {
             try requireActiveConfiguration()
             guard backend.capabilities.contains(.write) else { throw BackendError(.permission, "This destination is read-only.") }
             try RemotePath.validateName(name)
@@ -156,7 +156,7 @@ public final class DestinationEngine {
                        tags: Data?, changeTags: Bool, favoriteRank: Int64?, changeFavorite: Bool,
                        lastUsed: Date?, changeLastUsed: Bool, progress: Progress) throws -> Node {
         backend.prepare(progress: progress)
-        return try locked {
+        return try locked(progress) {
             var node = try require(id)
             if contents != nil || name != nil || parentID != nil {
                 try requireActiveConfiguration()
@@ -203,7 +203,7 @@ public final class DestinationEngine {
     }
     public func delete(id: String, version: Data?, progress: Progress = Progress(totalUnitCount: 1)) throws {
         backend.prepare(progress: progress)
-        try locked {
+        try locked(progress) {
             try requireActiveConfiguration()
             guard backend.capabilities.contains(.delete), id != Node.rootID else { throw BackendError(.permission, "This item cannot be deleted.") }
             guard let node = try catalogue.node(id) else { return } // idempotent replay
